@@ -42,15 +42,10 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.StringTokenizer;
 
 public class PgDatabaseMetaData implements DatabaseMetaData {
-  // The backend prefers an operator or function whose argument types match exactly, in any schema of
-  // the search_path, over one in pg_catalog that needs an implicit cast. Where pg_catalog has no
-  // exact match, such as for name LIKE varchar or oid = int4, the queries below use
-  // OPERATOR(pg_catalog.op) or pg_catalog.fn().
 
   public PgDatabaseMetaData(PgConnection conn) {
     this.connection = conn;
@@ -164,7 +159,7 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
    */
   @Override
   public String getDatabaseProductName() throws SQLException {
-    return "PostgreSQL";
+    return "Crate";
   }
 
   @Override
@@ -1074,41 +1069,16 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
 
   @Override
   public int getDefaultTransactionIsolation() throws SQLException {
-    String sql =
-        "SELECT setting FROM pg_catalog.pg_settings WHERE name='default_transaction_isolation'";
-
-    try (Statement stmt = connection.createStatement();
-         ResultSet rs = stmt.executeQuery(sql)) {
-      String level = null;
-      if (rs.next()) {
-        level = rs.getString(1);
-      }
-      if (level == null) {
-        throw new PSQLException(
-            GT.tr(
-                "Unable to determine a value for DefaultTransactionIsolation due to missing "
-                    + " entry in pg_catalog.pg_settings WHERE name='default_transaction_isolation'."),
-            PSQLState.UNEXPECTED_ERROR);
-      }
-      // PostgreSQL returns the value in lower case, so using "toLowerCase" here would be
-      // slightly more efficient.
-      switch (level.toLowerCase(Locale.ROOT)) {
-        case "read uncommitted":
-          return Connection.TRANSACTION_READ_UNCOMMITTED;
-        case "repeatable read":
-          return Connection.TRANSACTION_REPEATABLE_READ;
-        case "serializable":
-          return Connection.TRANSACTION_SERIALIZABLE;
-        case "read committed":
-        default: // Best guess.
-          return Connection.TRANSACTION_READ_COMMITTED;
-      }
+    if (connection.isStrict()) {
+      return Connection.TRANSACTION_NONE;
+    } else {
+      return Connection.TRANSACTION_READ_UNCOMMITTED;
     }
   }
 
   @Override
   public boolean supportsTransactions() throws SQLException {
-    return true;
+    return !connection.isStrict();
   }
 
   /**
@@ -1119,20 +1089,24 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
    */
   @Override
   public boolean supportsTransactionIsolationLevel(int level) throws SQLException {
-    switch (level) {
-      case Connection.TRANSACTION_READ_UNCOMMITTED:
-      case Connection.TRANSACTION_READ_COMMITTED:
-      case Connection.TRANSACTION_REPEATABLE_READ:
-      case Connection.TRANSACTION_SERIALIZABLE:
-        return true;
-      default:
-        return false;
+    if (connection.isStrict()) {
+      return level == Connection.TRANSACTION_NONE;
+    } else {
+      switch (level) {
+        case Connection.TRANSACTION_READ_UNCOMMITTED:
+        case Connection.TRANSACTION_READ_COMMITTED:
+        case Connection.TRANSACTION_REPEATABLE_READ:
+        case Connection.TRANSACTION_SERIALIZABLE:
+          return true;
+        default:
+          return false;
+      }
     }
   }
 
   @Override
   public boolean supportsDataDefinitionAndDataManipulationTransactions() throws SQLException {
-    return true;
+    return !connection.isStrict();
   }
 
   @Override
@@ -1218,7 +1192,7 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
           + " n.nspname AS \"PROCEDURE_SCHEM\", p.proname AS \"PROCEDURE_NAME\", "
           + "NULL, NULL, NULL, d.description AS \"REMARKS\", "
           + DatabaseMetaData.procedureReturnsResult + " AS \"PROCEDURE_TYPE\", "
-          + " p.proname OPERATOR(pg_catalog.||) '_' OPERATOR(pg_catalog.||) p.oid AS \"SPECIFIC_NAME\" "
+          + " p.proname || '_' || p.oid AS \"SPECIFIC_NAME\" "
           + " FROM pg_catalog.pg_namespace n, pg_catalog.pg_proc p "
           + " LEFT JOIN pg_catalog.pg_description d ON (p.oid=d.objoid) "
           + " LEFT JOIN pg_catalog.pg_class c ON (d.classoid=c.oid AND c.relname='pg_proc') "
@@ -1230,15 +1204,15 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
       sql.append(" AND p.prokind='p'");
     }
     if (schemaPattern != null) {
-      sql.append(" AND n.nspname OPERATOR(pg_catalog.~~) ?");
+      sql.append(" AND n.nspname LIKE ?");
       args.add(schemaPattern);
     }
     if (procedureNamePattern != null) {
-      sql.append(" AND p.proname OPERATOR(pg_catalog.~~) ?");
+      sql.append(" AND p.proname LIKE ?");
       args.add(procedureNamePattern);
     }
     if (connection.getHideUnprivilegedObjects()) {
-      sql.append(" AND pg_catalog.has_function_privilege(p.oid,'EXECUTE')");
+      sql.append(" AND has_function_privilege(p.oid,'EXECUTE')");
     }
     sql.append(" ORDER BY \"PROCEDURE_SCHEM\", \"PROCEDURE_NAME\", p.oid::text ");
 
@@ -1287,11 +1261,11 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
           + " WHERE p.pronamespace=n.oid AND p.prorettype=t.oid ");
     List<String> args = new ArrayList<>();
     if (schemaPattern != null) {
-      sql.append(" AND n.nspname OPERATOR(pg_catalog.~~) ?");
+      sql.append(" AND n.nspname LIKE ?");
       args.add(schemaPattern);
     }
     if (procedureNamePattern != null) {
-      sql.append(" AND p.proname OPERATOR(pg_catalog.~~) ?");
+      sql.append(" AND p.proname LIKE ?");
       args.add(procedureNamePattern);
     }
     sql.append(" ORDER BY n.nspname, p.proname, p.oid::text ");
@@ -1418,7 +1392,7 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
       if ("c".equals(returnTypeType) || ("p".equals(returnTypeType) && argModesArray != null)) {
         PreparedStatement columnstmt = connection.prepareStatement(
             "SELECT a.attname,a.atttypid FROM pg_catalog.pg_attribute a "
-                + " WHERE a.attrelid OPERATOR(pg_catalog.=) ?"
+                + " WHERE a.attrelid = ?"
                 + " AND NOT a.attisdropped AND a.attnum > 0 ORDER BY a.attnum ");
         columnstmt.setInt(1, returnTypeRelid);
         ResultSet columnrs = columnstmt.executeQuery();
@@ -1481,7 +1455,7 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
 
     StringBuilder select = new StringBuilder(
         "SELECT current_database() AS \"TABLE_CAT\", n.nspname AS \"TABLE_SCHEM\", c.relname AS \"TABLE_NAME\", "
-             + " CASE n.nspname OPERATOR(pg_catalog.~) '^pg_' OR n.nspname = 'information_schema' "
+             + " CASE n.nspname LIKE 'pg\\_%' OR n.nspname = 'information_schema' "
              + " WHEN true THEN CASE "
              + " WHEN n.nspname = 'pg_catalog' OR n.nspname = 'information_schema' THEN CASE c.relkind "
              + "  WHEN 'r' THEN 'SYSTEM TABLE' "
@@ -1521,17 +1495,17 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
              + " '' as \"TYPE_CAT\", '' as \"TYPE_SCHEM\", '' as \"TYPE_NAME\", "
              + "'' AS \"SELF_REFERENCING_COL_NAME\", '' AS \"REF_GENERATION\" "
              + " FROM pg_catalog.pg_namespace n, pg_catalog.pg_class c "
-             + " LEFT JOIN pg_catalog.pg_description d ON (c.oid = d.objoid AND d.objsubid = 0  and d.classoid OPERATOR(pg_catalog.=) 'pg_class'::regclass) "
+             + " LEFT JOIN pg_catalog.pg_description d ON (c.oid = d.objoid AND d.objsubid = 0  and d.classoid = 'pg_class'::regclass) "
              + " WHERE c.relnamespace = n.oid ");
 
     List<String> args = new ArrayList<>();
     if (schemaPattern != null) {
-      select.append(" AND n.nspname OPERATOR(pg_catalog.~~) ?");
+      select.append(" AND n.nspname LIKE ?");
       args.add(schemaPattern);
     }
 
     if (connection.getHideUnprivilegedObjects()) {
-      select.append(" AND pg_catalog.has_table_privilege(c.oid, ?)");
+      select.append(" AND has_table_privilege(c.oid, ?)");
       // as of https://git.postgresql.org/gitweb/?p=postgresql.git;a=commit;h=fefa76f70fdc75c91f80bddce2df7a8825205962
       // The RULE privilege has been removed
       if (connection.getServerMajorVersion() < ServerVersion.v18.getMajorVersionNumber()) {
@@ -1544,7 +1518,7 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
     orderby = " ORDER BY \"TABLE_TYPE\",\"TABLE_SCHEM\",\"TABLE_NAME\" ";
 
     if (tableNamePattern != null) {
-      select.append(" AND c.relname OPERATOR(pg_catalog.~~) ?");
+      select.append(" AND c.relname LIKE ?");
       args.add(tableNamePattern);
     }
 
@@ -1564,32 +1538,43 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
     return executeMetadataStatement(select.toString(), args).unwrap(PgResultSet.class).upperCaseFieldLabels();
   }
 
+  public CrateVersion getCrateVersion() throws SQLException {
+    try (Statement stmt = connection.createStatement();
+        ResultSet rs = stmt.executeQuery(
+            "select version['number'] as version from sys.nodes limit 1")) {
+      if (rs.next()) {
+        return new CrateVersion(castNonNull(rs.getString("version")));
+      }
+    }
+    throw new SQLException("unable to fetch Crate version");
+  }
+
   private static final Map<String, Map<String, String>> tableTypeClauses;
 
   static {
     tableTypeClauses = new HashMap<>();
     Map<String, String> ht = new HashMap<>();
     tableTypeClauses.put("TABLE", ht);
-    ht.put("SCHEMAS", "c.relkind = 'r' AND n.nspname OPERATOR(pg_catalog.!~) '^pg_' AND n.nspname <> 'information_schema'");
-    ht.put("NOSCHEMAS", "c.relkind = 'r' AND c.relname !~ '^pg_'");
+    ht.put("SCHEMAS", "c.relkind = 'r' AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'");
+    ht.put("NOSCHEMAS", "c.relkind = 'r' AND c.relname NOT LIKE 'pg\\_%'");
     ht = new HashMap<>();
     tableTypeClauses.put("PARTITIONED TABLE", ht);
-    ht.put("SCHEMAS", "c.relkind = 'p' AND n.nspname OPERATOR(pg_catalog.!~) '^pg_' AND n.nspname <> 'information_schema'");
-    ht.put("NOSCHEMAS", "c.relkind = 'p' AND c.relname !~ '^pg_'");
+    ht.put("SCHEMAS", "c.relkind = 'p' AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'");
+    ht.put("NOSCHEMAS", "c.relkind = 'p' AND c.relname NOT LIKE 'pg\\_%'");
     ht = new HashMap<>();
     tableTypeClauses.put("VIEW", ht);
     ht.put("SCHEMAS",
         "c.relkind = 'v' AND n.nspname <> 'pg_catalog' AND n.nspname <> 'information_schema'");
-    ht.put("NOSCHEMAS", "c.relkind = 'v' AND c.relname !~ '^pg_'");
+    ht.put("NOSCHEMAS", "c.relkind = 'v' AND c.relname NOT LIKE 'pg\\_%'");
     ht = new HashMap<>();
     tableTypeClauses.put("INDEX", ht);
     ht.put("SCHEMAS",
-        "c.relkind = 'i' AND n.nspname OPERATOR(pg_catalog.!~) '^pg_' AND n.nspname <> 'information_schema'");
-    ht.put("NOSCHEMAS", "c.relkind = 'i' AND c.relname !~ '^pg_'");
+        "c.relkind = 'i' AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'");
+    ht.put("NOSCHEMAS", "c.relkind = 'i' AND c.relname NOT LIKE 'pg\\_%'");
     ht = new HashMap<>();
     tableTypeClauses.put("PARTITIONED INDEX", ht);
-    ht.put("SCHEMAS", "c.relkind = 'I' AND n.nspname OPERATOR(pg_catalog.!~) '^pg_' AND n.nspname <> 'information_schema'");
-    ht.put("NOSCHEMAS", "c.relkind = 'I' AND c.relname !~ '^pg_'");
+    ht.put("SCHEMAS", "c.relkind = 'I' AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'");
+    ht.put("NOSCHEMAS", "c.relkind = 'I' AND c.relname NOT LIKE 'pg\\_%'");
     ht = new HashMap<>();
     tableTypeClauses.put("SEQUENCE", ht);
     ht.put("SCHEMAS", "c.relkind = 'S'");
@@ -1597,49 +1582,49 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
     ht = new HashMap<>();
     tableTypeClauses.put("TYPE", ht);
     ht.put("SCHEMAS",
-        "c.relkind = 'c' AND n.nspname OPERATOR(pg_catalog.!~) '^pg_' AND n.nspname <> 'information_schema'");
-    ht.put("NOSCHEMAS", "c.relkind = 'c' AND c.relname !~ '^pg_'");
+        "c.relkind = 'c' AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'");
+    ht.put("NOSCHEMAS", "c.relkind = 'c' AND c.relname NOT LIKE 'pg\\_%'");
     ht = new HashMap<>();
     tableTypeClauses.put("SYSTEM TABLE", ht);
     ht.put("SCHEMAS",
         "c.relkind = 'r' AND (n.nspname = 'pg_catalog' OR n.nspname = 'information_schema')");
     ht.put("NOSCHEMAS",
-        "c.relkind = 'r' AND c.relname ~ '^pg_' AND c.relname !~ '^pg_toast_' AND c.relname !~ '^pg_temp_'");
+        "c.relkind = 'r' AND c.relname LIKE 'pg\\_%' AND c.relname NOT LIKE 'pg\\_toast\\_%' AND c.relname NOT LIKE 'pg\\_temp\\_%'");
     ht = new HashMap<>();
     tableTypeClauses.put("SYSTEM TOAST TABLE", ht);
     ht.put("SCHEMAS", "c.relkind = 'r' AND n.nspname = 'pg_toast'");
-    ht.put("NOSCHEMAS", "c.relkind = 'r' AND c.relname ~ '^pg_toast_'");
+    ht.put("NOSCHEMAS", "c.relkind = 'r' AND c.relname LIKE 'pg\\_toast\\_%'");
     ht = new HashMap<>();
     tableTypeClauses.put("SYSTEM TOAST INDEX", ht);
     ht.put("SCHEMAS", "c.relkind = 'i' AND n.nspname = 'pg_toast'");
-    ht.put("NOSCHEMAS", "c.relkind = 'i' AND c.relname ~ '^pg_toast_'");
+    ht.put("NOSCHEMAS", "c.relkind = 'i' AND c.relname LIKE 'pg\\_toast\\_%'");
     ht = new HashMap<>();
     tableTypeClauses.put("SYSTEM VIEW", ht);
     ht.put("SCHEMAS",
         "c.relkind = 'v' AND (n.nspname = 'pg_catalog' OR n.nspname = 'information_schema') ");
-    ht.put("NOSCHEMAS", "c.relkind = 'v' AND c.relname ~ '^pg_'");
+    ht.put("NOSCHEMAS", "c.relkind = 'v' AND c.relname LIKE 'pg\\_%'");
     ht = new HashMap<>();
     tableTypeClauses.put("SYSTEM INDEX", ht);
     ht.put("SCHEMAS",
         "c.relkind = 'i' AND (n.nspname = 'pg_catalog' OR n.nspname = 'information_schema') ");
     ht.put("NOSCHEMAS",
-        "c.relkind = 'v' AND c.relname ~ '^pg_' AND c.relname !~ '^pg_toast_' AND c.relname !~ '^pg_temp_'");
+        "c.relkind = 'v' AND c.relname LIKE 'pg\\_%' AND c.relname NOT LIKE 'pg\\_toast\\_%' AND c.relname NOT LIKE 'pg\\_temp\\_%'");
     ht = new HashMap<>();
     tableTypeClauses.put("TEMPORARY TABLE", ht);
-    ht.put("SCHEMAS", "c.relkind IN ('r','p') AND n.nspname OPERATOR(pg_catalog.~) '^pg_temp_' ");
-    ht.put("NOSCHEMAS", "c.relkind IN ('r','p') AND c.relname ~ '^pg_temp_' ");
+    ht.put("SCHEMAS", "c.relkind IN ('r','p') AND n.nspname LIKE 'pg\\_temp\\_%' ");
+    ht.put("NOSCHEMAS", "c.relkind IN ('r','p') AND c.relname LIKE 'pg\\_temp\\_%' ");
     ht = new HashMap<>();
     tableTypeClauses.put("TEMPORARY INDEX", ht);
-    ht.put("SCHEMAS", "c.relkind = 'i' AND n.nspname OPERATOR(pg_catalog.~) '^pg_temp_' ");
-    ht.put("NOSCHEMAS", "c.relkind = 'i' AND c.relname ~ '^pg_temp_' ");
+    ht.put("SCHEMAS", "c.relkind = 'i' AND n.nspname LIKE 'pg\\_temp\\_%' ");
+    ht.put("NOSCHEMAS", "c.relkind = 'i' AND c.relname LIKE 'pg\\_temp\\_%' ");
     ht = new HashMap<>();
     tableTypeClauses.put("TEMPORARY VIEW", ht);
-    ht.put("SCHEMAS", "c.relkind = 'v' AND n.nspname OPERATOR(pg_catalog.~) '^pg_temp_' ");
-    ht.put("NOSCHEMAS", "c.relkind = 'v' AND c.relname ~ '^pg_temp_' ");
+    ht.put("SCHEMAS", "c.relkind = 'v' AND n.nspname LIKE 'pg\\_temp\\_%' ");
+    ht.put("NOSCHEMAS", "c.relkind = 'v' AND c.relname LIKE 'pg\\_temp\\_%' ");
     ht = new HashMap<>();
     tableTypeClauses.put("TEMPORARY SEQUENCE", ht);
-    ht.put("SCHEMAS", "c.relkind = 'S' AND n.nspname OPERATOR(pg_catalog.~) '^pg_temp_' ");
-    ht.put("NOSCHEMAS", "c.relkind = 'S' AND c.relname ~ '^pg_temp_' ");
+    ht.put("SCHEMAS", "c.relkind = 'S' AND n.nspname LIKE 'pg\\_temp\\_%' ");
+    ht.put("NOSCHEMAS", "c.relkind = 'S' AND c.relname LIKE 'pg\\_temp\\_%' ");
     ht = new HashMap<>();
     tableTypeClauses.put("FOREIGN TABLE", ht);
     ht.put("SCHEMAS", "c.relkind = 'f'");
@@ -1669,16 +1654,16 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
     StringBuilder sql = new StringBuilder(
         // langauge=sql
         "SELECT nspname AS \"TABLE_SCHEM\", current_database() AS \"TABLE_CATALOG\" FROM pg_catalog.pg_namespace "
-          + " WHERE nspname <> 'pg_toast' AND (nspname OPERATOR(pg_catalog.!~) '^pg_temp_' "
-          + " OR nspname = (pg_catalog.current_schemas(true))[1]) AND (nspname OPERATOR(pg_catalog.!~) '^pg_toast_temp_' "
-          + " OR nspname OPERATOR(pg_catalog.=) pg_catalog.replace((pg_catalog.current_schemas(true))[1], 'pg_temp_', 'pg_toast_temp_')) ");
+          + " WHERE nspname <> 'pg_toast' AND (nspname !~ '^pg_temp_' "
+          + " OR nspname = (pg_catalog.current_schemas(true))[1]) AND (nspname !~ '^pg_toast_temp_' "
+          + " OR nspname = replace((pg_catalog.current_schemas(true))[1], 'pg_temp_', 'pg_toast_temp_')) ");
     List<String> args = new ArrayList<>(1);
     if (schemaPattern != null) {
-      sql.append(" AND nspname OPERATOR(pg_catalog.~~) ?");
+      sql.append(" AND nspname LIKE ?");
       args.add(schemaPattern);
     }
     if (connection.getHideUnprivilegedObjects()) {
-      sql.append(" AND pg_catalog.has_schema_privilege(nspname, 'USAGE, CREATE')");
+      sql.append(" AND has_schema_privilege(nspname, 'USAGE, CREATE')");
     }
     sql.append(" ORDER BY \"TABLE_SCHEM\"");
 
@@ -1797,20 +1782,23 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
            + " LEFT JOIN pg_catalog.pg_class dc ON (dc.oid=dsc.classoid AND dc.relname='pg_class') "
            + " LEFT JOIN pg_catalog.pg_namespace dn ON (dc.relnamespace=dn.oid AND dn.nspname='pg_catalog') "
            + " WHERE c.relkind in ('r','p','v','f','m') and a.attnum > 0 AND NOT a.attisdropped ");
+    // CrateDB's pg_attribute holds a row for every subcolumn of an object column, named like
+    // o['b']['c']. They are dropped here, below row_number(), so they take no column number.
+    sql.append(" AND a.attname NOT LIKE '%[%' AND a.attname NOT LIKE '%.%' ");
 
     if (schemaPattern != null) {
-      sql.append(" AND n.nspname OPERATOR(pg_catalog.~~) ?");
+      sql.append(" AND n.nspname LIKE ?");
       args.add(schemaPattern);
     }
     if (tableNamePattern != null) {
-      sql.append(" AND c.relname OPERATOR(pg_catalog.~~) ?");
+      sql.append(" AND c.relname LIKE ?");
       args.add(tableNamePattern);
     }
     if (connection.haveMinimumServerVersion(ServerVersion.v8_4)) {
       sql.append(") c WHERE true ");
     }
     if (columnNamePattern != null) {
-      sql.append(" AND attname OPERATOR(pg_catalog.~~) ?");
+      sql.append(" AND attname LIKE ?");
       args.add(columnNamePattern);
     }
     sql.append(" ORDER BY nspname,c.relname,attnum ");
@@ -2000,15 +1988,15 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
 
     List<String> args = new ArrayList<>();
     if (schema != null) {
-      sql.append(" AND n.nspname OPERATOR(pg_catalog.=) ?");
+      sql.append(" AND n.nspname = ?");
       args.add(schema);
     }
     if (table != null) {
-      sql.append(" AND c.relname OPERATOR(pg_catalog.=) ?");
+      sql.append(" AND c.relname = ?");
       args.add(table);
     }
     if (columnNamePattern != null) {
-      sql.append(" AND a.attname OPERATOR(pg_catalog.~~) ?");
+      sql.append(" AND a.attname LIKE ?");
       args.add(columnNamePattern);
     }
     sql.append(" ORDER BY attname ");
@@ -2088,12 +2076,12 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
 
     List<String> args = new ArrayList<>();
     if (schemaPattern != null) {
-      sql.append(" AND n.nspname OPERATOR(pg_catalog.~~) ?");
+      sql.append(" AND n.nspname LIKE ?");
       args.add(schemaPattern);
     }
 
     if (tableNamePattern != null) {
-      sql.append(" AND c.relname OPERATOR(pg_catalog.~~) ?");
+      sql.append(" AND c.relname LIKE ?");
       args.add(tableNamePattern);
     }
     sql.append(" ORDER BY nspname, relname ");
@@ -2341,11 +2329,11 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
           + "WHERE true ");
     List<String> args = new ArrayList<>(2);
     if (schema != null) {
-      sql.append(" AND n.nspname OPERATOR(pg_catalog.=) ?");
+      sql.append(" AND n.nspname = ?");
       args.add(schema);
     }
 
-    sql.append(" AND ct.relname OPERATOR(pg_catalog.=) ?"
+    sql.append(" AND ct.relname = ?"
         + " AND i.indisprimary "
         + " ORDER BY a.attnum ");
     args.add(table);
@@ -2384,48 +2372,15 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
   public ResultSet getVersionColumns(
       @Nullable String catalog, @Nullable String schema, String table)
       throws SQLException {
-    String currentCatalog = connection.getCatalog();
-    Field[] f = new Field[8];
-    List<Tuple> v = new ArrayList<>(); // The new ResultSet tuple stuff
-
-    f[0] = new Field("SCOPE", Oid.INT2);
-    f[1] = new Field("COLUMN_NAME", Oid.VARCHAR);
-    f[2] = new Field("DATA_TYPE", Oid.INT2);
-    f[3] = new Field("TYPE_NAME", Oid.VARCHAR);
-    f[4] = new Field("COLUMN_SIZE", Oid.INT4);
-    f[5] = new Field("BUFFER_LENGTH", Oid.INT4);
-    f[6] = new Field("DECIMAL_DIGITS", Oid.INT2);
-    f[7] = new Field("PSEUDO_COLUMN", Oid.INT2);
-
-    if (catalog != null && !catalog.equals(currentCatalog)) {
-      return ((BaseStatement) createMetaDataStatement()).createDriverResultSet(f, v);
-    }
-    byte[] @Nullable [] tuple = new byte[8][];
-
-    /*
-     * Postgresql does not have any column types that are automatically updated like some databases'
-     * timestamp type. We can't tell what rules or triggers might be doing, so we are left with the
-     * system columns that change on an update. An update may change all of the following system
-     * columns: ctid, xmax, xmin, cmax, and cmin. Depending on if we are in a transaction and
-     * whether we roll it back or not the only guaranteed change is to ctid. -KJ
-     */
-
-    tuple[0] = null;
-    tuple[1] = connection.encodeString("ctid");
-    tuple[2] =
-        connection.encodeString(Integer.toString(connection.getTypeInfo().getSQLType("tid")));
-    tuple[3] = connection.encodeString("tid");
-    tuple[4] = null;
-    tuple[5] = null;
-    tuple[6] = null;
-    tuple[7] =
-        connection.encodeString(Integer.toString(DatabaseMetaData.versionColumnPseudo));
-    v.add(new Tuple(tuple));
-
-    /*
-     * Perhaps we should check that the given catalog.schema.table actually exists. -KJ
-     */
-    return ((BaseStatement) createMetaDataStatement()).createDriverResultSet(f, v);
+    return emptyResult(
+        col("SCOPE", Oid.INT2),
+        col("COLUMN_NAME"),
+        col("DATA_TYPE", Oid.INT4),
+        col("TYPE_NAME"),
+        col("COLUMN_SIZE", Oid.INT4),
+        col("BUFFER_LENGTH", Oid.INT4),
+        col("DECIMAL_DIGITS", Oid.INT2),
+        col("PSEUDO_COLUMN", Oid.INT2));
   }
 
   @Override
@@ -2475,12 +2430,12 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
 
     List<String> args = new ArrayList<>(2);
     if (schema != null) {
-      sql.append(" AND n.nspname OPERATOR(pg_catalog.=) ?");
+      sql.append(" AND n.nspname = ?");
       args.add(schema);
     }
 
     if (table != null) {
-      sql.append(" AND ct.relname OPERATOR(pg_catalog.=) ?");
+      sql.append(" AND ct.relname = ?");
       args.add(table);
     }
 
@@ -2537,7 +2492,7 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
 
     List<String> args = new ArrayList<>(2);
     if (schema != null && !schema.isEmpty()) {
-      sql.append(" AND n.nspname OPERATOR(pg_catalog.=) ?");
+      sql.append(" AND n.nspname = ?");
       args.add(schema);
     } else {
       // The table name carries no schema qualifier, so it resolves through the session's
@@ -2550,7 +2505,7 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
     }
 
     if (table != null && !table.isEmpty()) {
-      sql.append(" AND ct.relname OPERATOR(pg_catalog.=) ?");
+      sql.append(" AND ct.relname = ?");
       args.add(table);
     }
 
@@ -2672,19 +2627,19 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
     }
 
     if (primarySchema != null) {
-      sql.append(" AND pkn.nspname OPERATOR(pg_catalog.=) ?");
+      sql.append(" AND pkn.nspname = ?");
       args.add(primarySchema);
     }
     if (foreignSchema != null) {
-      sql.append(" AND fkn.nspname OPERATOR(pg_catalog.=) ?");
+      sql.append(" AND fkn.nspname = ?");
       args.add(foreignSchema);
     }
     if (primaryTable != null) {
-      sql.append(" AND pkc.relname OPERATOR(pg_catalog.=) ?");
+      sql.append(" AND pkc.relname = ?");
       args.add(primaryTable);
     }
     if (foreignTable != null) {
-      sql.append(" AND fkc.relname OPERATOR(pg_catalog.=) ?");
+      sql.append(" AND fkc.relname = ?");
       args.add(foreignTable);
     }
 
@@ -2717,11 +2672,35 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
         foreignSchema, foreignTable);
   }
 
+  // The names CREATE TABLE accepts, keyed by the pg_type name of the column they declare.
+  private static final Map<String, List<String>> typeNames = new HashMap<>();
+
+  static {
+    typeNames.put("bool", Arrays.asList("boolean"));
+    typeNames.put("char", Arrays.asList("byte"));
+    typeNames.put("int2", Arrays.asList("smallint", "short", "int2"));
+    typeNames.put("int4", Arrays.asList("integer", "int", "int4"));
+    typeNames.put("int8", Arrays.asList("bigint", "long", "int8"));
+    typeNames.put("float4", Arrays.asList("real", "float", "float4"));
+    typeNames.put("float8", Arrays.asList("double precision", "double", "float8"));
+    typeNames.put("numeric", Arrays.asList("numeric", "decimal"));
+    typeNames.put("bpchar", Arrays.asList("character", "char"));
+    typeNames.put("varchar",
+        Arrays.asList("varchar", "character varying", "text", "string", "name", "ip"));
+    typeNames.put("bit", Arrays.asList("bit"));
+    typeNames.put("timestamp", Arrays.asList("timestamp without time zone", "timestamp"));
+    typeNames.put("timestamptz", Arrays.asList("timestamp with time zone", "timestamptz"));
+    typeNames.put("uuid", Arrays.asList("uuid"));
+    typeNames.put("json", Arrays.asList("object", "geo_shape"));
+    typeNames.put("point", Arrays.asList("geo_point"));
+    typeNames.put("_float4", Arrays.asList("float_vector"));
+  }
+
   @Override
   public ResultSet getTypeInfo() throws SQLException {
 
     Field[] f = new Field[18];
-    List<Tuple> v = new ArrayList<>(); // The new ResultSet tuple stuff
+    List<Tuple> v = new ArrayList<>();
 
     f[0] = new Field("TYPE_NAME", Oid.VARCHAR);
     f[1] = new Field("DATA_TYPE", Oid.INT2);
@@ -2746,10 +2725,10 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
           + " JOIN pg_catalog.pg_namespace n ON (t.typnamespace = n.oid) "
           + " WHERE n.nspname  != 'pg_toast'"
           + " AND "
-          + " (t.typrelid OPERATOR(pg_catalog.=) 0 OR (SELECT c.relkind = 'c' FROM pg_catalog.pg_class c WHERE c.oid = t.typrelid))";
+          + " (t.typrelid = 0 OR (SELECT c.relkind = 'c' FROM pg_catalog.pg_class c WHERE c.oid = t.typrelid))";
 
     if (connection.getHideUnprivilegedObjects() && connection.haveMinimumServerVersion(ServerVersion.v9_2)) {
-      sql += " AND pg_catalog.has_type_privilege(t.oid, 'USAGE')";
+      sql += " AND has_type_privilege(t.oid, 'USAGE')";
     }
 
     Statement stmt = connection.createStatement();
@@ -2772,12 +2751,14 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
     }
 
     while (rs.next()) {
+      List<String> names = typeNames.get(castNonNull(rs.getString(1)));
+      if (names == null) {
+        continue;
+      }
       byte[] @Nullable [] tuple = new byte[19][];
-      String typname = castNonNull(rs.getString(1));
       int typeOid = (int) rs.getLong(2);
 
-      tuple[0] = connection.encodeString(typname);
-      int sqlType = connection.getTypeInfo().getSQLType(typname);
+      int sqlType = connection.getTypeInfo().getSQLType(typeOid);
       tuple[1] =
           connection.encodeString(Integer.toString(sqlType));
 
@@ -2808,29 +2789,12 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
       // 12 - LOCAL_TYPE_NAME is null
       // 15 & 16 are unused so we return null
       tuple[17] = b10; // everything is base 10
-      v.add(new Tuple(tuple));
 
-      // add pseudo-type serial, bigserial, smallserial
-      if ("int4".equals(typname)) {
-        byte[] @Nullable [] tuple1 = tuple.clone();
-
-        tuple1[0] = connection.encodeString("serial");
-        tuple1[11] = bt;
-        v.add(new Tuple(tuple1));
-      } else if ("int8".equals(typname)) {
-        byte[] @Nullable [] tuple1 = tuple.clone();
-
-        tuple1[0] = connection.encodeString("bigserial");
-        tuple1[11] = bt;
-        v.add(new Tuple(tuple1));
-      } else if ("int2".equals(typname) && connection.haveMinimumServerVersion(ServerVersion.v9_2)) {
-        byte[] @Nullable [] tuple1 = tuple.clone();
-
-        tuple1[0] = connection.encodeString("smallserial");
-        tuple1[11] = bt;
-        v.add(new Tuple(tuple1));
+      for (String name : names) {
+        byte[] @Nullable [] row = tuple.clone();
+        row[0] = connection.encodeString(name);
+        v.add(new Tuple(row));
       }
-
     }
     rs.close();
     stmt.close();
@@ -2850,156 +2814,20 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
   public ResultSet getIndexInfo(
       @Nullable String catalog, @Nullable String schema, String tableName,
       boolean unique, boolean approximate) throws SQLException {
-
-    String currentCatalog = connection.getCatalog();
-    Field[] f = new Field[14];
-    List<Tuple> v = new ArrayList<>(); // The new ResultSet tuple stuff
-
-    f[0] = new Field("TABLE_CAT", Oid.VARCHAR);
-    f[1] = new Field("TABLE_SCHEM", Oid.VARCHAR);
-    f[2] = new Field("TABLE_NAME", Oid.INT4);
-    f[3] = new Field("NON_UNIQUE", Oid.BOOL);
-    f[4] = new Field("INDEX_QUALIFIER", Oid.VARCHAR);
-    f[5] = new Field("INDEX_NAME", Oid.VARCHAR);
-    f[6] = new Field("TYPE", Oid.INT2);
-    f[7] = new Field("ORDINAL_POSITION", Oid.INT2);
-    f[8] = new Field("COLUMN_NAME", Oid.VARCHAR);
-    f[9] = new Field("ASC_OR_DESC", Oid.VARCHAR);
-    f[10] = new Field("CARDINALITY", Oid.INT8);
-    f[11] = new Field("PAGES", Oid.INT8);
-    f[12] = new Field("FILTER_CONDITION", Oid.VARCHAR);
-    f[13] = new Field("REMARKS", Oid.VARCHAR);
-
-    if (catalog != null && !catalog.equals(currentCatalog)) {
-      return ((BaseStatement) createMetaDataStatement()).createDriverResultSet(f, v);
-    }
-    /*
-     * This is a complicated function because we have three possible situations: <= 7.2 no schemas,
-     * single column functional index 7.3 schemas, single column functional index >= 7.4 schemas,
-     * multi-column expression index >= 8.3 supports ASC/DESC column info >= 9.0 no longer renames
-     * index columns on a table column rename, so we must look at the table attribute names
-     *
-     * with the single column functional index we need an extra join to the table's pg_attribute
-     * data to get the column the function operates on.
-     */
-    StringBuilder sql = new StringBuilder();
-    List<String> args = new ArrayList<>();
-    if (connection.haveMinimumServerVersion(ServerVersion.v8_3)) {
-      sql.append(
-          // language=sql
-          "SELECT "
-                + "    tmp.TABLE_CAT AS \"TABLE_CAT\", "
-                + "    tmp.TABLE_SCHEM AS \"TABLE_SCHEM\", "
-                + "    tmp.TABLE_NAME AS \"TABLE_NAME\", "
-                + "    tmp.NON_UNIQUE AS \"NON_UNIQUE\", "
-                + "    tmp.INDEX_QUALIFIER AS \"INDEX_QUALIFIER\", "
-                + "    tmp.INDEX_NAME AS \"INDEX_NAME\", "
-                + "    tmp.TYPE AS \"TYPE\", "
-                + "    tmp.ORDINAL_POSITION AS \"ORDINAL_POSITION\", "
-                + "    trim(both '\"' from pg_catalog.pg_get_indexdef(tmp.CI_OID, tmp.ORDINAL_POSITION, false)) AS \"COLUMN_NAME\", "
-                + (connection.haveMinimumServerVersion(ServerVersion.v9_6)
-                        ? "  CASE tmp.AM_NAME "
-                        + "    WHEN 'btree' THEN CASE tmp.I_INDOPTION[tmp.ORDINAL_POSITION - 1] & 1::smallint "
-                        + "      WHEN 1 THEN 'D' "
-                        + "      ELSE 'A' "
-                        + "    END "
-                        + "    ELSE NULL "
-                        + "  END AS \"ASC_OR_DESC\", "
-                        : "  CASE tmp.AM_CANORDER "
-                        + "    WHEN true THEN CASE tmp.I_INDOPTION[tmp.ORDINAL_POSITION - 1] & 1::smallint "
-                        + "      WHEN 1 THEN 'D' "
-                        + "      ELSE 'A' "
-                        + "    END "
-                        + "    ELSE NULL "
-                        + "  END AS \"ASC_OR_DESC\", ")
-                + "    tmp.CARDINALITY AS \"CARDINALITY\", "
-                + "    tmp.PAGES AS \"PAGES\", "
-                + "    tmp.FILTER_CONDITION AS \"FILTER_CONDITION\", "
-                + "    tmp.REMARKS AS \"REMARKS\""
-                + "FROM (");
-      sql.append(
-          // language=sql
-          "SELECT current_database() AS TABLE_CAT, "
-            + " n.nspname AS TABLE_SCHEM, "
-            + "  ct.relname AS TABLE_NAME, NOT i.indisunique AS NON_UNIQUE, "
-            + "  NULL AS INDEX_QUALIFIER, ci.relname AS INDEX_NAME, "
-            + "  CASE i.indisclustered "
-            + "    WHEN true THEN " + DatabaseMetaData.tableIndexClustered
-            + "    ELSE CASE am.amname "
-            + "      WHEN 'hash' THEN " + DatabaseMetaData.tableIndexHashed
-            + "      ELSE " + DatabaseMetaData.tableIndexOther
-            + "    END "
-            + "  END AS TYPE, "
-            + "  (information_schema._pg_expandarray(i.indkey)).n AS ORDINAL_POSITION, "
-            + "  ci.reltuples AS CARDINALITY, "
-            + "  ci.relpages AS PAGES, "
-            + "  pg_catalog.pg_get_expr(i.indpred, i.indrelid) AS FILTER_CONDITION, "
-            + "  ci.oid AS CI_OID, "
-            + "  i.indoption AS I_INDOPTION, "
-            + (connection.haveMinimumServerVersion(ServerVersion.v9_6) ? "  am.amname AS AM_NAME, " : "  am.amcanorder AS AM_CANORDER, ")
-            + "  d.description AS REMARKS "
-            + "FROM pg_catalog.pg_class ct "
-            + "  JOIN pg_catalog.pg_namespace n ON (ct.relnamespace = n.oid) "
-            + "  JOIN pg_catalog.pg_index i ON (ct.oid = i.indrelid) "
-            + "  JOIN pg_catalog.pg_class ci ON (ci.oid = i.indexrelid) "
-            + "  JOIN pg_catalog.pg_am am ON (ci.relam = am.oid) "
-            + "  LEFT JOIN pg_catalog.pg_description d ON (ci.oid = d.objoid) "
-            + "WHERE true ");
-
-      if (schema != null) {
-        sql.append(" AND n.nspname OPERATOR(pg_catalog.=) ?");
-        args.add(schema);
-      }
-
-      sql.append(" AND ct.relname OPERATOR(pg_catalog.=) ?");
-      args.add(tableName);
-
-      if (unique) {
-        sql.append(" AND i.indisunique ");
-      }
-
-      sql.append(") AS tmp");
-    } else {
-      sql.append(
-          // language=sql
-          "SELECT current_database() AS \"TABLE_CAT\", n.nspname AS \"TABLE_SCHEM\", "
-            + " ct.relname AS \"TABLE_NAME\", NOT i.indisunique AS \"NON_UNIQUE\", NULL AS \"INDEX_QUALIFIER\", ci.relname AS \"INDEX_NAME\", "
-            + " CASE i.indisclustered "
-            + " WHEN true THEN " + DatabaseMetaData.tableIndexClustered
-            + " ELSE CASE am.amname "
-            + " WHEN 'hash' THEN " + DatabaseMetaData.tableIndexHashed
-            + " ELSE " + DatabaseMetaData.tableIndexOther
-            + " END "
-            + " END AS \"TYPE\", "
-            + " a.attnum AS \"ORDINAL_POSITION\", "
-            + " CASE WHEN i.indexprs IS NULL THEN a.attname "
-            + " ELSE pg_catalog.pg_get_indexdef(ci.oid,a.attnum,false) END AS \"COLUMN_NAME\", "
-            + " NULL AS \"ASC_OR_DESC\", "
-            + " ci.reltuples AS \"CARDINALITY\", "
-            + " ci.relpages AS \"PAGES\", "
-            + " pg_catalog.pg_get_expr(i.indpred, i.indrelid) AS \"FILTER_CONDITION\", "
-            + " null AS \"REMARKS\" "
-            + " FROM pg_catalog.pg_namespace n, pg_catalog.pg_class ct, pg_catalog.pg_class ci, "
-            + " pg_catalog.pg_attribute a, pg_catalog.pg_am am "
-            + ", pg_catalog.pg_index i "
-            + " WHERE ct.oid=i.indrelid AND ci.oid=i.indexrelid AND a.attrelid=ci.oid AND ci.relam=am.oid "
-            + " AND n.oid = ct.relnamespace ");
-
-      if (schema != null) {
-        sql.append(" AND n.nspname OPERATOR(pg_catalog.=) ?");
-        args.add(schema);
-      }
-
-      sql.append(" AND ct.relname OPERATOR(pg_catalog.=) ?");
-      args.add(tableName);
-      if (unique) {
-        sql.append(" AND i.indisunique ");
-      }
-    }
-
-    sql.append(" ORDER BY \"NON_UNIQUE\", \"TYPE\", \"INDEX_NAME\", \"ORDINAL_POSITION\" ");
-
-    return executeMetadataStatement(sql.toString(), args).unwrap(PgResultSet.class).upperCaseFieldLabels();
+    return emptyResult(
+        col("TABLE_CAT"),
+        col("TABLE_SCHEM"),
+        col("TABLE_NAME"),
+        col("NON_UNIQUE", Oid.BOOL),
+        col("INDEX_QUALIFIER"),
+        col("INDEX_NAME"),
+        col("TYPE", Oid.INT2),
+        col("ORDINAL_POSITION", Oid.INT2),
+        col("COLUMN_NAME"),
+        col("ASC_OR_DESC"),
+        col("CARDINALITY", Oid.INT8),
+        col("PAGES", Oid.INT8),
+        col("FILTER_CONDITION"));
   }
 
   // ** JDBC 2 Extensions **
@@ -3115,7 +2943,7 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
       long longTypOid = typeInfo.intOidToLong(typOid);
       int sqlType = typeInfo.getSQLType(typOid);
 
-      sqlwhen.append(" when base_type.oid OPERATOR(pg_catalog.=) ").append(longTypOid).append(" then ").append(sqlType);
+      sqlwhen.append(" when base_type.oid = ").append(longTypOid).append(" then ").append(sqlType);
     }
     sql += sqlwhen.toString();
 
@@ -3157,18 +2985,18 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
         // strip out just the typeName
         typeNamePattern = typeNamePattern.substring(secondQualifier + 1);
       }
-      toAdd.append(" and t.typname OPERATOR(pg_catalog.~~) ").append(escapeQuotes(typeNamePattern));
+      toAdd.append(" and t.typname like ").append(escapeQuotes(typeNamePattern));
     }
 
     // schemaPattern may have been modified above
     if (schemaPattern != null) {
-      toAdd.append(" and n.nspname OPERATOR(pg_catalog.~~) ").append(escapeQuotes(schemaPattern));
+      toAdd.append(" and n.nspname like ").append(escapeQuotes(schemaPattern));
     }
     sql += toAdd.toString();
 
     if (connection.getHideUnprivilegedObjects()
         && connection.haveMinimumServerVersion(ServerVersion.v9_2)) {
-      sql += " AND pg_catalog.has_type_privilege(t.oid, 'USAGE')";
+      sql += " AND has_type_privilege(t.oid, 'USAGE')";
     }
 
     sql += " order by \"DATA_TYPE\", \"TYPE_SCHEM\", \"TYPE_NAME\" ";
@@ -3293,7 +3121,7 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
     String funcTypeSql = DatabaseMetaData.functionResultUnknown + " ";
     if (pgFuncResultExists) {
       funcTypeSql = " CASE "
-              + "   WHEN (pg_catalog.format_type(p.prorettype, null) = 'unknown') THEN " + DatabaseMetaData.functionResultUnknown
+              + "   WHEN (format_type(p.prorettype, null) = 'unknown') THEN " + DatabaseMetaData.functionResultUnknown
               + "   WHEN "
               + "     (substring(pg_get_function_result(p.oid) from 0 for 6) = 'TABLE') OR "
               + "     (substring(pg_get_function_result(p.oid) from 0 for 6) = 'SETOF') THEN " + DatabaseMetaData.functionReturnsTable
@@ -3308,7 +3136,7 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
             + " n.nspname AS \"FUNCTION_SCHEM\", p.proname AS \"FUNCTION_NAME\", "
             + " d.description AS \"REMARKS\", "
             + funcTypeSql + " AS \"FUNCTION_TYPE\", "
-            + " p.proname OPERATOR(pg_catalog.||) '_' OPERATOR(pg_catalog.||) p.oid AS \"SPECIFIC_NAME\" "
+            + " p.proname || '_' || p.oid AS \"SPECIFIC_NAME\" "
             + "FROM pg_catalog.pg_proc p "
             + "INNER JOIN pg_catalog.pg_namespace n ON p.pronamespace=n.oid "
             + "LEFT JOIN pg_catalog.pg_description d ON p.oid=d.objoid "
@@ -3322,15 +3150,15 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
     if the user provides a schema then search inside the schema for it
      */
     if (schemaPattern != null) {
-      sql.append(" AND n.nspname OPERATOR(pg_catalog.~~) ?");
+      sql.append(" AND n.nspname LIKE ?");
       args.add(schemaPattern);
     }
     if (functionNamePattern != null) {
-      sql.append(" AND p.proname OPERATOR(pg_catalog.~~) ?");
+      sql.append(" AND p.proname LIKE ?");
       args.add(functionNamePattern);
     }
     if (connection.getHideUnprivilegedObjects()) {
-      sql.append(" AND pg_catalog.has_function_privilege(p.oid,'EXECUTE')");
+      sql.append(" AND has_function_privilege(p.oid,'EXECUTE')");
     }
     sql.append(" ORDER BY \"FUNCTION_SCHEM\", \"FUNCTION_NAME\", p.oid::text ");
 
@@ -3376,11 +3204,11 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
         + " WHERE p.pronamespace=n.oid AND p.prorettype=t.oid ");
     List<String> args = new ArrayList<>();
     if (schemaPattern != null) {
-      sql.append(" AND n.nspname OPERATOR(pg_catalog.~~) ?");
+      sql.append(" AND n.nspname LIKE ?");
       args.add(schemaPattern);
     }
     if (functionNamePattern != null) {
-      sql.append(" AND p.proname OPERATOR(pg_catalog.~~) ?");
+      sql.append(" AND p.proname LIKE ?");
       args.add(functionNamePattern);
     }
     sql.append(" ORDER BY n.nspname, p.proname, p.oid::text ");
@@ -3508,7 +3336,7 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
       if ("c".equals(returnTypeType) || ("p".equals(returnTypeType) && argModesArray != null)) {
         PreparedStatement columnstmt = connection.prepareStatement(
             "SELECT a.attname,a.atttypid FROM pg_catalog.pg_attribute a "
-                + " WHERE a.attrelid OPERATOR(pg_catalog.=) ?"
+                + " WHERE a.attrelid = ?"
                 + " AND NOT a.attisdropped AND a.attnum > 0 ORDER BY a.attnum ");
         columnstmt.setInt(1, returnTypeRelid);
         ResultSet columnrs = columnstmt.executeQuery();
@@ -3551,8 +3379,19 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
   public ResultSet getPseudoColumns(@Nullable String catalog, @Nullable String schemaPattern,
       @Nullable String tableNamePattern, @Nullable String columnNamePattern)
       throws SQLException {
-    throw Driver.notImplemented(this.getClass(),
-        "getPseudoColumns(String, String, String, String)");
+    return emptyResult(
+        col("TABLE_CAT"),
+        col("TABLE_SCHEM"),
+        col("TABLE_NAME"),
+        col("COLUMN_NAME"),
+        col("DATA_TYPE", Oid.INT4),
+        col("COLUMN_SIZE", Oid.INT4),
+        col("DECIMAL_DIGITS", Oid.INT4),
+        col("NUM_PREC_RADIX", Oid.INT4),
+        col("COLUMN_USAGE"),
+        col("REMARKS"),
+        col("CHAR_OCTET_LENGTH", Oid.INT4),
+        col("IS_NULLABLE"));
   }
 
   @Override
@@ -3587,23 +3426,51 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
   public ResultSet getSuperTypes(@Nullable String catalog, @Nullable String schemaPattern,
       @Nullable String typeNamePattern)
       throws SQLException {
-    throw Driver.notImplemented(this.getClass(),
-        "getSuperTypes(String,String,String)");
+    return emptyResult(
+        col("TYPE_CAT"),
+        col("TYPE_SCHEM"),
+        col("TYPE_NAME"),
+        col("SUPERTYPE_CAT"),
+        col("SUPERTYPE_SCHEM"),
+        col("SUPERTYPE_NAME"));
   }
 
   @Override
   public ResultSet getSuperTables(@Nullable String catalog, @Nullable String schemaPattern,
       @Nullable String tableNamePattern)
       throws SQLException {
-    throw Driver.notImplemented(this.getClass(),
-        "getSuperTables(String,String,String,String)");
+    return emptyResult(
+        col("TABLE_CAT"),
+        col("TABLE_SCHEM"),
+        col("TABLE_NAME"),
+        col("SUPERTABLE_NAME"));
   }
 
   @Override
   public ResultSet getAttributes(@Nullable String catalog, @Nullable String schemaPattern,
       @Nullable String typeNamePattern, @Nullable String attributeNamePattern) throws SQLException {
-    throw Driver.notImplemented(this.getClass(),
-        "getAttributes(String,String,String,String)");
+    return emptyResult(
+        col("TYPE_CAT"),
+        col("TYPE_SCHEM"),
+        col("TYPE_NAME"),
+        col("ATTR_NAME"),
+        col("DATA_TYPE", Oid.INT4),
+        col("ATTR_TYPE_NAME"),
+        col("ATTR_SIZE", Oid.INT4),
+        col("DECIMAL_DIGITS", Oid.INT4),
+        col("NUM_PREC_RADIX", Oid.INT4),
+        col("NULLABLE", Oid.INT4),
+        col("REMARKS"),
+        col("ATTR_DEF"),
+        col("SQL_DATA_TYPE", Oid.INT4),
+        col("SQL_DATETIME_SUB", Oid.INT4),
+        col("CHAR_OCTET_LENGTH", Oid.INT4),
+        col("ORDINAL_POSITION", Oid.INT4),
+        col("IS_NULLABLE"),
+        col("SCOPE_CATALOG"),
+        col("SCOPE_SCHEMA"),
+        col("SCOPE_TABLE"),
+        col("SOURCE_DATA_TYPE", Oid.INT2));
   }
 
   @Override
@@ -3654,5 +3521,18 @@ public class PgDatabaseMetaData implements DatabaseMetaData {
   @Override
   public boolean supportsStatementPooling() throws SQLException {
     return false;
+  }
+
+  private static Field col(String name, int oid) {
+    return new Field(name, oid);
+  }
+
+  private static Field col(String name) {
+    return new Field(name, Oid.VARCHAR);
+  }
+
+  private ResultSet emptyResult(Field... fields) throws SQLException {
+    return ((BaseStatement) createMetaDataStatement())
+        .createDriverResultSet(fields, Collections.emptyList());
   }
 }

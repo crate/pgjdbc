@@ -90,14 +90,14 @@ public class TypeInfoCache implements TypeInfo {
       {"numeric", Oid.NUMERIC, Types.NUMERIC, "java.math.BigDecimal", Oid.NUMERIC_ARRAY},
       {"float4", Oid.FLOAT4, Types.REAL, "java.lang.Float", Oid.FLOAT4_ARRAY},
       {"float8", Oid.FLOAT8, Types.DOUBLE, "java.lang.Double", Oid.FLOAT8_ARRAY},
-      {"char", Oid.CHAR, Types.CHAR, "java.lang.String", Oid.CHAR_ARRAY},
+      {"byte", Oid.CHAR, Types.TINYINT, "java.lang.Byte", Oid.CHAR_ARRAY},
       {"bpchar", Oid.BPCHAR, Types.CHAR, "java.lang.String", Oid.BPCHAR_ARRAY},
       {"varchar", Oid.VARCHAR, Types.VARCHAR, "java.lang.String", Oid.VARCHAR_ARRAY},
       {"varbit", Oid.VARBIT, Types.OTHER, "java.lang.String", Oid.VARBIT_ARRAY},
       {"text", Oid.TEXT, Types.VARCHAR, "java.lang.String", Oid.TEXT_ARRAY},
       {"name", Oid.NAME, Types.VARCHAR, "java.lang.String", Oid.NAME_ARRAY},
       {"bytea", Oid.BYTEA, Types.BINARY, "[B", Oid.BYTEA_ARRAY},
-      {"bool", Oid.BOOL, Types.BIT, "java.lang.Boolean", Oid.BOOL_ARRAY},
+      {"bool", Oid.BOOL, Types.BOOLEAN, "java.lang.Boolean", Oid.BOOL_ARRAY},
       {"bit", Oid.BIT, Types.BIT, "java.lang.Boolean", Oid.BIT_ARRAY},
       {"date", Oid.DATE, Types.DATE, "java.sql.Date", Oid.DATE_ARRAY},
       {"time", Oid.TIME, Types.TIME, "java.sql.Time", Oid.TIME_ARRAY},
@@ -106,7 +106,7 @@ public class TypeInfoCache implements TypeInfo {
       {"timestamptz", Oid.TIMESTAMPTZ, Types.TIMESTAMP, "java.sql.Timestamp",
           Oid.TIMESTAMPTZ_ARRAY},
       {"refcursor", Oid.REF_CURSOR, Types.REF_CURSOR, "java.sql.ResultSet", Oid.REF_CURSOR_ARRAY},
-      {"json", Oid.JSON, Types.OTHER, "org.postgresql.util.PGobject", Oid.JSON_ARRAY},
+      {"json", Oid.JSON, Types.JAVA_OBJECT, "org.postgresql.util.PGobject", Oid.JSON_ARRAY},
       {"jsonb", Oid.JSONB, Types.OTHER, "org.postgresql.util.PGobject", Oid.JSONB_ARRAY},
       {"point", Oid.POINT, Types.OTHER, "org.postgresql.geometric.PGpoint", Oid.POINT_ARRAY},
       {"box", Oid.BOX, Types.OTHER, "org.postgresql.geometric.PGBox", Oid.BOX_ARRAY}
@@ -119,6 +119,10 @@ public class TypeInfoCache implements TypeInfo {
    * <p>
    * Additional values used at runtime (including case variants) will be added to the map.
    * </p>
+   *
+   * <p>
+   * CrateDB's own type names are included so that they resolve to the same PG types.
+   * </p>
    */
   private static final ConcurrentMap<String, String> TYPE_ALIASES = new ConcurrentHashMap<>(30);
 
@@ -126,6 +130,7 @@ public class TypeInfoCache implements TypeInfo {
     TYPE_ALIASES.put("bool", "bool");
     TYPE_ALIASES.put("boolean", "bool");
     TYPE_ALIASES.put("smallint", "int2");
+    TYPE_ALIASES.put("short", "int2");
     TYPE_ALIASES.put("int2", "int2");
     TYPE_ALIASES.put("int", "int4");
     TYPE_ALIASES.put("integer", "int4");
@@ -133,7 +138,7 @@ public class TypeInfoCache implements TypeInfo {
     TYPE_ALIASES.put("long", "int8");
     TYPE_ALIASES.put("int8", "int8");
     TYPE_ALIASES.put("bigint", "int8");
-    TYPE_ALIASES.put("float", "float8");
+    TYPE_ALIASES.put("float", "float4");
     TYPE_ALIASES.put("real", "float4");
     TYPE_ALIASES.put("float4", "float4");
     TYPE_ALIASES.put("double", "float8");
@@ -143,6 +148,8 @@ public class TypeInfoCache implements TypeInfo {
     TYPE_ALIASES.put("numeric", "numeric");
     TYPE_ALIASES.put("character varying", "varchar");
     TYPE_ALIASES.put("varchar", "varchar");
+    TYPE_ALIASES.put("string", "varchar");
+    TYPE_ALIASES.put("ip", "varchar");
     TYPE_ALIASES.put("time without time zone", "time");
     TYPE_ALIASES.put("time", "time");
     TYPE_ALIASES.put("time with time zone", "timetz");
@@ -151,6 +158,11 @@ public class TypeInfoCache implements TypeInfo {
     TYPE_ALIASES.put("timestamp", "timestamp");
     TYPE_ALIASES.put("timestamp with time zone", "timestamptz");
     TYPE_ALIASES.put("timestamptz", "timestamptz");
+    TYPE_ALIASES.put("object", "json");
+    TYPE_ALIASES.put("geo_shape", "json");
+    TYPE_ALIASES.put("geo_point", "point");
+    TYPE_ALIASES.put("float_vector", "float4");
+    TYPE_ALIASES.put("character", "bpchar");
   }
 
   @SuppressWarnings("method.invocation")
@@ -245,20 +257,26 @@ public class TypeInfoCache implements TypeInfo {
     // People can name their own types starting with _.
     // Other types use typelem that aren't actually arrays, like box.
     //
-    // in case of multiple records (in different schemas) choose the one the server resolves the
-    // unqualified name to,
+    // in case of multiple records (in different schemas) choose the one from the current
+    // schema,
     // otherwise take the last version of a type that is at least more deterministic then before
     // (keeping old behaviour of finding types, that should not be found without correct search
     // path)
     StringBuilder sql = new StringBuilder();
-    // pg_catalog has no operator for regproc = regproc or oid = int8, so an unqualified = could
-    // resolve to an operator in another schema of the search_path.
-    sql.append("SELECT typinput OPERATOR(pg_catalog.=) 'pg_catalog.array_in'::regproc as is_array, typtype, typname, pg_type.oid ");
+    sql.append("SELECT typinput='pg_catalog.array_in'::regproc as is_array, typtype, typname, pg_type.oid ");
     sql.append("  FROM pg_catalog.pg_type ");
+    sql.append("  LEFT JOIN (select ns.oid as nspoid, ns.nspname, r.r ");
+    sql.append("          from pg_namespace as ns ");
+    // -- go with older way of unnesting array to be compatible with 8.0
+    sql.append("          join ( select s.r, (current_schemas(false))[s.r] as nspname ");
+    sql.append("                   from generate_series(1, array_upper(current_schemas(false), 1)) as s(r) ) as r ");
+    sql.append("         using ( nspname ) ");
+    sql.append("       ) as sp ");
+    sql.append("    ON sp.nspoid = typnamespace ");
     if (typoidParam) {
-      sql.append(" WHERE pg_type.oid OPERATOR(pg_catalog.=) ? ");
+      sql.append(" WHERE pg_type.oid = ? ");
     }
-    sql.append(" ORDER BY pg_catalog.pg_type_is_visible(pg_type.oid) DESC, pg_type.oid DESC;");
+    sql.append(" ORDER BY sp.r, pg_type.oid DESC;");
     return sql.toString();
   }
 
@@ -406,11 +424,19 @@ public class TypeInfoCache implements TypeInfo {
       if (getOidStatementSimple == null) {
         String sql;
         // see comments in @getSQLType()
-        // The temporary types of other sessions are never visible to this one.
+        // -- go with older way of unnesting array to be compatible with 8.0
         sql = "SELECT pg_type.oid, typname "
               + "  FROM pg_catalog.pg_type "
-              + " WHERE typname OPERATOR(pg_catalog.=) ? AND NOT pg_catalog.pg_is_other_temp_schema(typnamespace)"
-              + " ORDER BY pg_catalog.pg_type_is_visible(pg_type.oid) DESC, pg_type.oid DESC LIMIT 1;";
+              + "  LEFT "
+              + "  JOIN (select ns.oid as nspoid, ns.nspname, r.r "
+              + "          from pg_namespace as ns "
+              + "          join ( select s.r, (current_schemas(false))[s.r] as nspname "
+              + "                   from generate_series(1, array_upper(current_schemas(false), 1)) as s(r) ) as r "
+              + "         using ( nspname ) "
+              + "       ) as sp "
+              + "    ON sp.nspoid = typnamespace "
+              + " WHERE typname = ? "
+              + " ORDER BY sp.r, pg_type.oid DESC LIMIT 1;";
         this.getOidStatementSimple = getOidStatementSimple = conn.prepareStatement(sql);
       }
       // coerce to lower case to handle upper case type names
@@ -430,8 +456,7 @@ public class TypeInfoCache implements TypeInfo {
               + "  FROM pg_catalog.pg_type t"
               + "  JOIN pg_catalog.pg_namespace n ON t.typnamespace = n.oid"
               + "  JOIN pg_catalog.pg_type arr ON arr.oid = t.typarray"
-              + " WHERE t.typname OPERATOR(pg_catalog.=) ?"
-              + " AND (n.nspname OPERATOR(pg_catalog.=) ? OR ? AND pg_catalog.pg_type_is_visible(t.oid))"
+              + " WHERE t.typname = ? AND (n.nspname = ? OR ? AND n.nspname = ANY (current_schemas(true)))"
               + " ORDER BY t.oid DESC LIMIT 1";
         } else {
           sql = "SELECT t.oid, t.typname "
@@ -451,8 +476,7 @@ public class TypeInfoCache implements TypeInfo {
         String sql = "SELECT t.oid, t.typname "
             + "  FROM pg_catalog.pg_type t"
             + "  JOIN pg_catalog.pg_namespace n ON t.typnamespace = n.oid"
-            + " WHERE t.typname OPERATOR(pg_catalog.=) ?"
-            + " AND (n.nspname OPERATOR(pg_catalog.=) ? OR ? AND pg_catalog.pg_type_is_visible(t.oid))"
+            + " WHERE t.typname = ? AND (n.nspname = ? OR ? AND n.nspname = ANY (current_schemas(true)))"
             + " ORDER BY t.oid DESC LIMIT 1";
         this.getOidStatementComplexNonArray = getOidStatementComplexNonArray = conn.prepareStatement(sql);
       }
@@ -587,9 +611,9 @@ public class TypeInfoCache implements TypeInfo {
     PreparedStatement getNameStatement = this.getNameStatement;
     if (getNameStatement == null) {
       String sql;
-      sql = "SELECT pg_catalog.pg_type_is_visible(t.oid), n.nspname, t.typname "
+      sql = "SELECT n.nspname = ANY(current_schemas(true)), n.nspname, t.typname "
             + "FROM pg_catalog.pg_type t "
-            + "JOIN pg_catalog.pg_namespace n ON t.typnamespace = n.oid WHERE t.oid OPERATOR(pg_catalog.=) ?";
+            + "JOIN pg_catalog.pg_namespace n ON t.typnamespace = n.oid WHERE t.oid = ?";
 
       this.getNameStatement = getNameStatement = conn.prepareStatement(sql);
     }
@@ -664,7 +688,7 @@ public class TypeInfoCache implements TypeInfo {
     if (getArrayDelimiterStatement == null) {
       String sql;
       sql = "SELECT e.typdelim FROM pg_catalog.pg_type t, pg_catalog.pg_type e "
-            + "WHERE t.oid OPERATOR(pg_catalog.=) ? and t.typelem = e.oid";
+            + "WHERE t.oid = ? and t.typelem = e.oid";
       this.getArrayDelimiterStatement = getArrayDelimiterStatement = conn.prepareStatement(sql);
     }
     return getArrayDelimiterStatement;
@@ -675,6 +699,10 @@ public class TypeInfoCache implements TypeInfo {
     try (ResourceLock ignore = lock.obtain()) {
       if (oid == Oid.UNSPECIFIED) {
         return Oid.UNSPECIFIED;
+      }
+
+      if (oid == Oid.JSON) {
+        return Oid.JSON;
       }
 
       Integer pgType = pgArrayToPgType.get(oid);
@@ -723,9 +751,9 @@ public class TypeInfoCache implements TypeInfo {
     PreparedStatement getArrayElementOidStatement = this.getArrayElementOidStatement;
     if (getArrayElementOidStatement == null) {
       String sql;
-      sql = "SELECT e.oid, pg_catalog.pg_type_is_visible(e.oid), n.nspname, e.typname "
+      sql = "SELECT e.oid, n.nspname = ANY(current_schemas(true)), n.nspname, e.typname "
             + "FROM pg_catalog.pg_type t JOIN pg_catalog.pg_type e ON t.typelem = e.oid "
-            + "JOIN pg_catalog.pg_namespace n ON e.typnamespace = n.oid WHERE t.oid OPERATOR(pg_catalog.=) ?";
+            + "JOIN pg_catalog.pg_namespace n ON t.typnamespace = n.oid WHERE t.oid = ?";
       this.getArrayElementOidStatement = getArrayElementOidStatement = conn.prepareStatement(sql);
     }
     return getArrayElementOidStatement;
