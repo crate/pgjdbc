@@ -1602,6 +1602,14 @@ org.postgresql.test.jdbc2.RefCursorTest#testResult[1]
 org.postgresql.test.jdbc2.RefCursorTest#testResult[2]
 org.postgresql.test.jdbc2.ResultSetTest#testPrepareCallWithInvalidResultSetConcurrency[1]
 org.postgresql.test.jdbc2.ResultSetTest#testPrepareCallWithInvalidResultSetConcurrency[2]
+org.postgresql.test.jdbc2.SearchPathLookupTest#arrayElementInOtherSchemaLookup
+org.postgresql.test.jdbc2.SearchPathLookupTest#otherSessionTemporaryTypeLookup
+org.postgresql.test.jdbc2.SearchPathLookupTest#searchPathBuiltInTypeLookup
+org.postgresql.test.jdbc2.SearchPathOperatorTest#databaseMetaData
+org.postgresql.test.jdbc2.SearchPathOperatorTest#databaseMetaDataHideUnprivilegedObjects
+org.postgresql.test.jdbc2.SearchPathOperatorTest#resultSetMetaData
+org.postgresql.test.jdbc2.SearchPathOperatorTest#typeInfo
+org.postgresql.test.jdbc2.SearchPathOperatorTest#updatableResultSet
 org.postgresql.test.jdbc2.TimestampTest#testCalendarModification[1]
 org.postgresql.test.jdbc2.TimestampTest#testCalendarModification[2]
 org.postgresql.test.jdbc2.TimestampTest#testInfinity[1]
