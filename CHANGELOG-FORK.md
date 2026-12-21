@@ -1,9 +1,15 @@
 # Changelog
 
 Changes in comparison to the upstream driver, forked at version REL42.2.5 and replayed
-onto REL42.7.14.
+onto REL42.7.15.
 
 ## [Unreleased]
+- Keep the unqualified operators and functions in the catalog queries of `PgDatabaseMetaData`,
+  `PgResultSetMetaData` and `TypeInfoCache`, because CrateDB does not run the forms that
+  REL42.7.15 writes there, such as `OPERATOR(pg_catalog.op)` and `pg_type_is_visible()`. This
+  leaves out the fix for CVE-2026-134844, whose attack needs operators or types created by a
+  user, which CrateDB does not have. The upstream tests for these forms are listed in
+  `.github/stock-baseline/expected-failures.txt`
 - Answer `DatabaseMetaData` with pgJDBC's pg_catalog queries, which need CrateDB 6.0 or later.
   The fork's information_schema queries listed in the older entries below are not carried over
 - Run the stock tests only in the Stock baseline workflow, which fails when the tests that fail
